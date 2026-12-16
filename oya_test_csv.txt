@@ -1,0 +1,482 @@
+Python 3.15.2 (v3.15.2:5e58eaad7c5, Oct 25 2026, 14:19:34) [Clang 21.0.0 (clang-2100.1.1.101)] on darwin
+Enter "help" below or click "Help" above for more information.
+>>> name "Schedule ITAM Report - CSV Attachment"
+... 
+... rs_pt_ver 20180301
+... 
+... type "policy"
+... 
+... short_description "Schedule a Flexera ITAM Custom View report and send it as a CSV email attachment."
+... 
+... long_description "Retrieves a Flexera ITAM report, combines paginated results, formats the data and emails the report as a CSV attachment."
+... 
+... doc_link "https://github.com/flexera-public/policy_templates/tree/master/operational/flexera/itam/schedule_itam_report"
+... 
+... severity "medium"
+... 
+... category "Operational"
+... 
+... default_frequency "weekly"
+... 
+... info(
+...   version: "0.3.0",
+...   provider: "Flexera",
+...   service: "IT Asset Management",
+...   policy_set: "Schedule Report",
+...   hide_skip_approvals: "true"
+... )
+... 
+... ###############################################################################
+... # PARAMETERS
+... ###############################################################################
+... 
+... parameter "param_email" do
+...   type "list"
+...   category "Policy Settings"
+...   label "Email Addresses"
+  description "Email addresses of recipients."
+  default []
+end
+
+parameter "param_report_id" do
+  type "string"
+  category "Policy Settings"
+  label "Flexera ITAM Report ID"
+  description "ID of the Flexera ITAM Custom View Report."
+end
+
+parameter "param_report_title" do
+  type "string"
+  category "Policy Settings"
+  label "Report Title"
+  description "Report title and email subject."
+  default "Flexera ITAM Report"
+end
+
+parameter "param_report_datetime" do
+  type "string"
+  category "Policy Settings"
+  label "Show Full Date/Time"
+  description "Use Yes for ISO-8601 timestamps or No for dates only."
+  allowed_values "Yes", "No"
+  default "Yes"
+end
+
+###############################################################################
+# AUTHENTICATION
+###############################################################################
+
+credentials "auth_flexera" do
+  schemes "oauth2"
+  label "flexera"
+  description "Select Flexera One OAuth2 credentials"
+  tags "provider=flexera"
+end
+
+###############################################################################
+# PAGINATION
+###############################################################################
+
+pagination "pagination_itam" do
+
+  get_page_marker do
+
+    body_path jq(
+      response,
+      'try(.nextPage | split("skipToken=") | .[1] | sub("%3D";"=";"g") | sub("%253D";"=";"g")) catch null'
+    )
+
+  end
+
+  set_page_marker do
+    query "skipToken"
+  end
+
+end
+
+###############################################################################
+# REPORT ID
+###############################################################################
+
+datasource "ds_report_id" do
+  run_script $js_report_id, $param_report_id
+end
+
+script "js_report_id", type: "javascript" do
+
+  parameters "param_report_id"
+  result "result"
+
+  code <<-'EOS'
+
+    result = {
+      value: param_report_id.trim()
+    };
+
+  EOS
+
+end
+
+###############################################################################
+# FLEXERA API HOSTS
+###############################################################################
+
+datasource "ds_flexera_api_hosts" do
+  run_script $js_flexera_api_hosts, rs_optima_host
+end
+
+script "js_flexera_api_hosts", type: "javascript" do
+
+  parameters "rs_optima_host"
+  result "result"
+
+  code <<-'EOS'
+
+    var host_table = {
+
+      "api.optima.flexeraeng.com": {
+        api: "api.flexera.com",
+        flexera: "api.flexera.com",
+        fsm: "api.fsm.flexeraeng.com",
+        grs: "grs-front.iam-us-east-1.flexeraeng.com",
+        ui: "app.flexera.com",
+        tld: "flexera.com"
+      },
+
+      "api.optima-eu.flexeraeng.com": {
+        api: "api.flexera.eu",
+        flexera: "api.flexera.eu",
+        fsm: "api.fsm-eu.flexeraeng.com",
+        grs: "grs-front.eu-central-1.iam-eu.flexeraeng.com",
+        ui: "app.flexera.eu",
+        tld: "flexera.eu"
+      },
+
+      "api.optima-apac.flexeraeng.com": {
+        api: "api.flexera.au",
+        flexera: "api.flexera.au",
+        fsm: "api.fsm-apac.flexeraeng.com",
+        grs: "grs-front.ap-southeast-2.iam-apac.flexeraeng.com",
+        ui: "app.flexera.au",
+        tld: "flexera.au"
+      },
+
+      "api.optima.flexeraengdev.com": {
+        api: "api.flexeratest.com",
+        flexera: "api.flexeratest.com",
+        fsm: "api.fsm.flexeraengdev.com",
+        grs: "grs-front.iam-us-east-1.flexeraengdev.com",
+        ui: "app.flexeratest.com",
+        tld: "flexeratest.com"
+      }
+
+    };
+
+    result = host_table[rs_optima_host];
+
+  EOS
+
+end
+
+###############################################################################
+# FETCH FLEXERA ITAM REPORT
+###############################################################################
+
+datasource "ds_fnms_reports" do
+
+  request do
+
+    auth $auth_flexera
+
+    pagination $pagination_itam
+
+    host val($ds_flexera_api_hosts, "flexera")
+
+    path join([
+      "/fnms/v1/orgs/",
+      rs_org_id,
+      "/reports/",
+      val($ds_report_id, "value"),
+      "/execute"
+    ])
+
+    header "Content-Type", "application/json"
+
+    header "User-Agent", "RS Policies"
+
+  end
+
+  result do
+    encoding "json"
+    field "values", jmes_path(response, "values")
+  end
+
+end
+
+###############################################################################
+# COMBINE PAGINATED RESULTS
+###############################################################################
+
+datasource "ds_fnms_reports_combined" do
+
+  run_script $js_fnms_reports_combined, $ds_fnms_reports
+
+end
+
+script "js_fnms_reports_combined", type: "javascript" do
+
+  parameters "ds_fnms_reports"
+  result "result"
+
+  code <<-'EOS'
+
+    result = [];
+
+    _.each(ds_fnms_reports, function(page) {
+
+      if (page && page.values) {
+        result = result.concat(page.values);
+      }
+
+    });
+
+  EOS
+
+end
+
+###############################################################################
+# PREPARE CSV EXPORT DATA
+###############################################################################
+
+datasource "ds_csv_report" do
+
+  run_script $js_csv_report,
+    $ds_fnms_reports_combined,
+    $param_report_title,
+    $param_report_datetime
+
+end
+
+script "js_csv_report", type: "javascript" do
+
+  parameters "ds_fnms_reports_combined", "param_report_title", "param_report_datetime"
+
+  result "result"
+
+  code <<-'EOS'
+
+    var rows = ds_fnms_reports_combined || [];
+
+    var reportTitle = param_report_title.trim();
+
+    // Convert column names to readable labels
+
+    function humanizeColumnName(key) {
+
+      var parts = key.split("_");
+
+      if (
+        parts.length > 2 &&
+        /^R[0-9]+$/.test(parts[0]) &&
+        /^[a-z0-9]+$/i.test(parts[1])
+      ) {
+        parts = parts.slice(2);
+      }
+
+      var formattedName = parts.join(" / ");
+
+      formattedName = formattedName.replace(/([A-Z])+/g, " $&");
+
+      return formattedName.trim();
+    }
+
+    // Format report values
+
+    function formatValue(value) {
+
+      if (value === null || value === undefined) {
+        return "";
+      }
+
+      if (typeof value === "object") {
+        return JSON.stringify(value);
+      }
+
+      if (
+        param_report_datetime === "No" &&
+        typeof value === "string" &&
+        /^\d{4}-\d{2}-\d{2}T/.test(value)
+      ) {
+
+        var date = new Date(value);
+
+        if (!isNaN(date.getTime())) {
+          return date.toISOString().substring(0, 10);
+        }
+
+      }
+
+      return value;
+    }
+
+    // Collect all column names from every row
+
+    var columnKeys = _.uniq(
+      _.flatten(
+        _.map(rows, function(row) {
+          return _.keys(row);
+        })
+      )
+    ).sort();
+
+    // Create stable, unique export column names
+
+    var columnNames = {};
+    var usedNames = {};
+
+    _.each(columnKeys, function(key) {
+
+      var label = humanizeColumnName(key);
+
+      if (!label) {
+        label = key;
+      }
+
+      var uniqueLabel = label;
+      var suffix = 2;
+
+      while (usedNames[uniqueLabel]) {
+        uniqueLabel = label + " (" + suffix + ")";
+        suffix++;
+      }
+
+      usedNames[uniqueLabel] = true;
+      columnNames[key] = uniqueLabel;
+
+    });
+
+    // Build export records
+
+    var reportData = _.map(rows, function(row) {
+
+      var formattedRow = {};
+
+      _.each(columnKeys, function(key) {
+
+        formattedRow[columnNames[key]] = formatValue(row[key]);
+
+      });
+
+      return formattedRow;
+
+    });
+
+    // Return report metadata and export records
+
+    result = {
+
+      name: reportTitle,
+
+      row_count: reportData.length,
+
+      column_count: columnKeys.length,
+
+      reportData: reportData
+
+    };
+
+  EOS
+
+end
+
+###############################################################################
+# POLICY
+###############################################################################
+
+policy "pol_fnms_reports_combined" do
+
+  validate $ds_csv_report do
+
+    summary_template "{{ data.name }}"
+
+    detail_template <<-EOS
+Flexera ITAM Report
+
+Report: {{ data.name }}
+
+Number of records: {{ data.row_count }}
+
+Number of columns: {{ data.column_count }}
+
+The report is available as a CSV attachment.
+EOS
+
+    ###########################################################################
+    # CSV EXPORT
+    ###########################################################################
+
+    export "reportData" do
+
+      resource_level false
+
+    end
+
+    ###########################################################################
+    # ALWAYS TRIGGER REPORT EMAIL
+    ###########################################################################
+
+    check eq(1, 0)
+
+    escalate $esc_email
+
+  end
+
+end
+
+###############################################################################
+# EMAIL ESCALATION
+###############################################################################
+
+escalation "esc_email" do
+
+  automatic true
+
+  label "Send ITAM CSV Report"
+
+  description "Send Flexera ITAM report as CSV attachment"
+
+  email $param_email do
+
+    subject_template "{{ data.name }}"
+
+    body_template <<-EOS
+Hello,
+
+Please find the latest Flexera ITAM report attached.
+
+Report: {{ data.name }}
+
+Number of records: {{ data.row_count }}
+
+Number of columns: {{ data.column_count }}
+
+The report is provided in CSV format and can be opened in Microsoft Excel.
+
+Best regards
+License Management
+EOS
+
+    ###########################################################################
+    # ATTACH CSV FILE
+    ###########################################################################
+
+    attach_export_table true
+
+    ###########################################################################
+    # DO NOT INCLUDE DATA TABLE IN EMAIL BODY
+    ###########################################################################
+
+    body_table_max_rows 0
+
+  end
+
